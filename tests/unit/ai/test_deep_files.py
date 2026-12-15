@@ -8,6 +8,7 @@ workflow family. Downloads follow the server's family rule: a workflow may read
 files owned by itself, its ancestors and its descendants.
 """
 
+import base64
 import json
 import re
 import threading
@@ -55,6 +56,10 @@ class _State:
         self.clock = 0
         self.base = ""
         self.workflow_gets = 0
+        self.tasks = {}  # workflow id -> extra tasks [{"taskId", "referenceTaskName"}]
+        self.executions = []  # bodies of POST /api/workflow/execute/...
+        self.convert = None  # how the fake CONVERT_DOCUMENT behaves; see fake_convert
+        self.reasons = {}  # workflow id -> reasonForIncompletion
 
 
 STATE = _State()
@@ -77,6 +82,10 @@ class _Handler(BaseHTTPRequestHandler):
         return self.rfile.read(n) if n else b""
 
     def do_POST(self):
+        if urlparse(self.path).path.startswith("/api/workflow/execute/"):
+            body = json.loads(self._body())
+            STATE.executions.append(body)
+            return self._json(200, STATE.convert(body))
         if self.path == "/api/files":
             req = json.loads(self._body())
             STATE.clock += 1
@@ -86,6 +95,7 @@ class _Handler(BaseHTTPRequestHandler):
                 "fileName": req.get("fileName"),
                 "workflowId": req["workflowId"],
                 "taskId": req.get("taskId"),
+                "contentType": req.get("contentType"),
                 "storageType": "CONDUCTOR",
                 "uploadStatus": "UPLOADING",
                 "createdAt": STATE.clock,
@@ -126,10 +136,13 @@ class _Handler(BaseHTTPRequestHandler):
         if m:
             STATE.workflow_gets += 1
             wf = m.group(1)
-            tasks = [{"taskType": "SUB_WORKFLOW", "subWorkflowId": c}
+            tasks = [{"taskType": "SUB_WORKFLOW", "subWorkflowId": c,
+                      "taskId": f"call-{c}", "referenceTaskName": f"call_{c}"}
                      for c, parent in PARENTS.items() if parent == wf]
+            tasks += STATE.tasks.get(wf, [])
             return self._json(200, {"workflowId": wf,
                                     "parentWorkflowId": PARENTS.get(wf),
+                                    "reasonForIncompletion": STATE.reasons.get(wf),
                                     "tasks": tasks})
         m = re.fullmatch(r"/api/files/content/([^/]+)/([^/]+)", url.path)
         if m:
@@ -186,10 +199,11 @@ def test_write_then_read_and_list(files):
     assert read_file.__wrapped__(path="/notes/a.md", context=ctx())["content"] == "one\ntwo"
     listing = ls.__wrapped__(path="notes", context=ctx())
     assert listing["entries"] == [
-        {"name": "a.md", "type": "file", "size": 7, "written_by": "you"}
+        {"name": "a.md", "type": "file", "size": 7, "written_by": "you",
+         "content_type": "text/plain; charset=utf-8", "handle": "conductor://file/f1"}
     ]
-    # The logical path travels in the file name, encoded so it has no slash.
-    assert next(iter(files.records.values()))["fileName"] == "notes%2Fa.md"
+    # The absolute path travels in the file name, encoded so it has no slash.
+    assert next(iter(files.records.values()))["fileName"] == "%2Fnotes%2Fa.md"
 
 
 def test_newest_version_wins_and_versions_are_kept(files):
@@ -291,3 +305,247 @@ def test_export_run_downloads_every_visible_file(files, tmp_path):
 
     assert sorted(exported) == sorted(["src/m.py", tests.lstrip("/")])
     assert (tmp_path / "src" / "m.py").read_text() == "x = 1"
+
+
+def generated(files, workflow, name, content_type, data=b"bytes", task_ref=None,
+              status="UPLOADED"):
+    """Store a file the way a server AI task or a worker does: a plain name."""
+    files.clock += 1
+    file_id = f"g{files.clock}"
+    task_id = f"task-{file_id}" if task_ref else None
+    if task_ref:
+        files.tasks.setdefault(workflow, []).append(
+            {"taskType": "GENERATE_IMAGE", "taskId": task_id, "referenceTaskName": task_ref})
+    files.records[file_id] = {
+        "fileHandleId": f"conductor://file/{file_id}",
+        "fileName": name,
+        "workflowId": workflow,
+        "taskId": task_id,
+        "contentType": content_type,
+        "storageType": "CONDUCTOR",
+        "uploadStatus": status,
+        "fileSize": len(data),
+        "createdAt": files.clock,
+    }
+    files.content[file_id] = data
+    return f"conductor://file/{file_id}"
+
+
+def test_generated_files_are_run_files_under_generated(files):
+    write_file.__wrapped__(path="/notes/sources.md", content="s", context=ctx())
+    handle = generated(files, "root", "abc.pdf", "application/pdf", task_ref="make_pdf")
+
+    listed = deep_files.list_run_files("root")
+
+    assert sorted(listed) == ["generated/make_pdf/abc.pdf", "notes/sources.md"]
+    pdf = listed["generated/make_pdf/abc.pdf"]
+    assert (pdf.content_type, pdf.task_ref, pdf.handle, pdf.size) == (
+        "application/pdf", "make_pdf", handle, 5)
+    assert listed["notes/sources.md"].content_type == "text/plain; charset=utf-8"
+
+
+def test_a_file_with_no_task_goes_directly_under_generated(files):
+    generated(files, "root", "data.csv", "text/csv")
+
+    assert list(deep_files.list_run_files("root")) == ["generated/data.csv"]
+
+
+def test_a_failed_upload_is_not_a_run_file(files):
+    generated(files, "root", "half.mp3", "audio/mpeg", task_ref="speak", status="FAILED")
+    generated(files, "root", "ok.mp3", "audio/mpeg", task_ref="speak")
+
+    assert list(deep_files.list_run_files("root")) == ["generated/speak/ok.mp3"]
+
+
+def test_a_sub_agents_generated_file_is_listed_from_the_root(files):
+    generated(files, "sub-a-1", "x.png", "image/png", task_ref="draw")
+
+    listed = deep_files.list_run_files("root")
+
+    assert list(listed) == ["generated/draw/x.png"]
+    assert listed["generated/draw/x.png"].owner == "sub-a-1"
+
+
+def test_a_sub_agent_sees_its_parents_generated_file(files):
+    generated(files, "root", "x.png", "image/png", task_ref="draw")
+
+    assert list(deep_files.list_run_files("sub-a")) == ["generated/draw/x.png"]
+
+
+def test_export_run_filters_by_content_type(files, tmp_path):
+    write_file.__wrapped__(path="/report.md", content="r", context=ctx())
+    generated(files, "root", "x.png", "image/png", task_ref="draw")
+    generated(files, "root", "y.jpeg", "image/jpeg", task_ref="draw")
+    generated(files, "root", "s.mp3", "audio/mpeg", task_ref="speak")
+
+    images = deep_files.export_run("root", tmp_path / "img", types=["image/*"])
+    audio = deep_files.export_run("root", tmp_path / "mp3", types=["audio/mpeg"])
+    everything = deep_files.export_run("root", tmp_path / "all")
+
+    assert sorted(images) == ["generated/draw/x.png", "generated/draw/y.jpeg"]
+    assert audio == ["generated/speak/s.mp3"]
+    assert (tmp_path / "mp3" / "generated" / "speak" / "s.mp3").read_bytes() == b"bytes"
+    assert sorted(everything) == [
+        "generated/draw/x.png", "generated/draw/y.jpeg", "generated/speak/s.mp3", "report.md"]
+
+
+def test_a_type_pattern_ignores_parameters():
+    assert deep_files.matches_type("text/plain; charset=utf-8", ["text/*"])
+    assert not deep_files.matches_type("application/pdf", ["image/*"])
+    assert deep_files.matches_type("", None)
+
+
+PNG = b"\x89PNG\r\n\x1a\n\x00\x00"
+
+
+def test_ls_shows_generated_files_with_type_and_handle(files):
+    handle = generated(files, "root", "x.png", "image/png", data=PNG, task_ref="draw")
+
+    top = ls.__wrapped__(path="/generated", context=ctx())
+    inner = ls.__wrapped__(path="/generated/draw", context=ctx())
+
+    assert top["entries"] == [{"name": "draw", "type": "dir", "size": 0}]
+    assert inner["entries"] == [{"name": "x.png", "type": "file", "size": len(PNG),
+                                 "written_by": "you", "content_type": "image/png",
+                                 "handle": handle}]
+
+
+def test_read_file_returns_metadata_for_an_image(files):
+    handle = generated(files, "root", "x.png", "image/png", data=PNG, task_ref="draw")
+
+    out = read_file.__wrapped__(path="/generated/draw/x.png", context=ctx())
+
+    assert out == {"path": "/generated/draw/x.png", "content_type": "image/png",
+                   "size": len(PNG), "handle": handle,
+                   "note": "This file is not text, so its content is not shown."}
+
+
+def test_read_file_returns_the_text_of_a_generated_text_file(files):
+    generated(files, "root", "data.csv", "text/csv", data=b"a,b\n1,2")
+
+    assert read_file.__wrapped__(path="/generated/data.csv", context=ctx())["content"] == "a,b\n1,2"
+
+
+def test_read_file_with_no_content_type_decides_by_the_bytes(files):
+    generated(files, "root", "notes", None, data=b"plain words")
+    generated(files, "root", "blob", None, data=PNG)
+
+    assert read_file.__wrapped__(path="/generated/notes", context=ctx())["content"] == "plain words"
+    blob = read_file.__wrapped__(path="/generated/blob", context=ctx())
+    assert "content" not in blob
+    assert blob["content_type"] == "application/octet-stream"
+
+
+def fake_convert(files, status="COMPLETED", location=None):
+    """Make sync execute act like a one-task CONVERT_DOCUMENT workflow."""
+
+    def convert(body):
+        files.clock += 1
+        wf = f"export-{files.clock}"
+        fmt = body["input"]["format"]
+        out = {"workflowId": wf, "status": status}
+        if status != "COMPLETED":
+            files.reasons[wf] = "converter failed"
+            return out
+        loc = location
+        if loc is None:
+            content = f"{fmt}:{body['input']['markdown']}".encode()
+            loc = generated(files, wf, f"x.{fmt}", f"application/{fmt}", data=content)
+        out["output"] = {"location": loc, "contentType": f"application/{fmt}"}
+        return out
+
+    files.convert = convert
+
+
+def test_export_report_writes_every_format(files, tmp_path):
+    write_file.__wrapped__(path="/out/report.md", content="# Title", context=ctx())
+    fake_convert(files)
+
+    local = deep_files.export_report("root", "/out/report.md", dest=tmp_path)
+
+    assert local == [str(tmp_path / "out" / f"report.{e}") for e in ("pdf", "html", "md")]
+    assert (tmp_path / "out" / "report.pdf").read_bytes() == b"pdf:# Title"
+    assert (tmp_path / "out" / "report.html").read_bytes() == b"html:# Title"
+    assert (tmp_path / "out" / "report.md").read_text() == "# Title"
+    listed = deep_files.list_run_files("root")
+    assert listed["out/report.pdf"].content_type == "application/pdf"
+    assert listed["out/report.html"].owner == "root"
+    body = files.executions[0]
+    assert body["workflowDef"]["tasks"][0]["type"] == "CONVERT_DOCUMENT"
+    assert [b["input"]["format"] for b in files.executions] == ["pdf", "html"]
+
+
+def test_export_report_md_only_starts_no_workflow(files, tmp_path):
+    write_file.__wrapped__(path="/report.md", content="text", context=ctx())
+
+    assert deep_files.export_report("root", "report.md", formats=["md"], dest=tmp_path) == [
+        str(tmp_path / "report.md")]
+    assert files.executions == []
+
+
+def test_export_report_defaults_to_the_local_workspace(files, tmp_path, monkeypatch):
+    monkeypatch.setenv(deep_files.WORKSPACE_ENV, str(tmp_path))
+    write_file.__wrapped__(path="/report.md", content="text", context=ctx())
+
+    local = deep_files.export_report("root", "/report.md", formats=["md"])
+
+    assert local == [str(tmp_path / "root" / "report.md")]
+
+
+def test_export_report_of_a_missing_file_starts_no_workflow(files, tmp_path):
+    with pytest.raises(FileNotFoundError, match="/nope.md"):
+        deep_files.export_report("root", "/nope.md", dest=tmp_path)
+    assert files.executions == []
+
+
+def test_export_report_refuses_an_unknown_format(files, tmp_path):
+    with pytest.raises(ValueError, match="supported formats: pdf, html, md"):
+        deep_files.export_report("root", "/report.md", formats=("docx",), dest=tmp_path)
+
+
+def test_export_report_names_the_cause_when_conversion_fails(files, tmp_path):
+    write_file.__wrapped__(path="/report.md", content="text", context=ctx())
+    fake_convert(files, status="FAILED")
+
+    with pytest.raises(RuntimeError, match="did not complete.*FAILED.*converter failed"):
+        deep_files.export_report("root", "/report.md", formats=["pdf"], dest=tmp_path)
+
+
+def test_export_report_says_to_enable_file_storage(files, tmp_path):
+    write_file.__wrapped__(path="/report.md", content="text", context=ctx())
+    fake_convert(files, location="/home/conductor/worker-payload/x.pdf")
+
+    with pytest.raises(RuntimeError, match="conductor.file-storage.enabled=true"):
+        deep_files.export_report("root", "/report.md", formats=["pdf"], dest=tmp_path)
+
+
+def test_export_report_embeds_run_file_images(files, tmp_path):
+    handle = generated(files, "sub-a", "x.png", "image/png", data=PNG, task_ref="draw")
+    md = ("![a](/generated/draw/x.png)\n![b](" + handle + ' "t")\n'
+          "![c](https://example.com/c.png)\n![d](/missing.png)")
+    write_file.__wrapped__(path="/report.md", content=md, context=ctx())
+    fake_convert(files)
+
+    deep_files.export_report("root", "/report.md", formats=["html"], dest=tmp_path)
+
+    sent = files.executions[0]["input"]["markdown"]
+    uri = "data:image/png;base64," + base64.b64encode(PNG).decode()
+    assert sent == (f"![a]({uri})\n![b]({uri} \"t\")\n"
+                    "![c](https://example.com/c.png)\n![d](/missing.png)")
+    # The markdown file itself is not changed.
+    assert deep_files.read_run_file("root", "/report.md") == md
+
+
+@pytest.mark.parametrize("path", ["/generated/chart.svg", "/generated", "generated/a/b.md"])
+def test_no_agent_writes_under_generated(files, path):
+    with pytest.raises(ValueError, match="/generated holds files that tools generated"):
+        write_file.__wrapped__(path=path, content="x", context=ctx())
+    assert files.records == {}
+
+
+def test_edit_under_generated_is_refused(files):
+    generated(files, "root", "data.csv", "text/csv", data=b"a,b")
+
+    with pytest.raises(ValueError, match="/generated holds files"):
+        edit_file.__wrapped__(path="/generated/data.csv", old_string="a", new_string="c",
+                              context=ctx())

@@ -47,6 +47,7 @@ from conductor.ai.agents.deep_files import (
     STORAGE_ENV,
     SUBAGENTS_ENV,
     WORKSPACE_ENV,
+    export_report,
     export_run,
     list_run_files,
     read_run_file,
@@ -91,7 +92,9 @@ you need its content. Use edit_file for small changes; use write_file to create
 or replace a whole file. Use the file names your instructions ask for. Sub-agents
 write in their own directories under /subagents/; read their results from the
 paths they return. A sub-agent's directory belongs to it: you can read it but
-not change it. If two agents write the same path, the last write wins.
+not change it. If two agents write the same path, the last write wins. Files
+that tools generate, such as images and audio, appear under /generated/: use
+their paths, for example as a markdown image, but do not write there.
 
 ## Sub-agents
 Each sub-agent is a tool. Delegate a self-contained piece of work with a clear
@@ -323,6 +326,8 @@ def ls(path: str = "", context: ToolContext = None) -> dict:
 
     Returns:
         The entries with their type, size in bytes, and who wrote each file.
+        Files that a tool generated (images, audio, PDFs) are under "/generated"
+        and also give their content type and handle.
     """
     target = deep_files.resolve(context, path)
     files = deep_files.backend().list(context)
@@ -343,6 +348,10 @@ def ls(path: str = "", context: ToolContext = None) -> dict:
                 "size": entry.size,
                 "written_by": _writer(entry, context),
             }
+            if entry.content_type:
+                entries[name]["content_type"] = entry.content_type
+            if entry.handle:
+                entries[name]["handle"] = entry.handle
     if not entries and target:
         return {"path": _display(target), "entries": [], "error": "no such directory"}
     return {"path": _display(target), "entries": [entries[k] for k in sorted(entries)]}
@@ -358,13 +367,26 @@ def read_file(path: str, offset: int = 0, limit: int = 2000, context: ToolContex
         limit: Maximum number of lines to return.
 
     Returns:
-        The requested lines and the file's total line count.
+        The requested lines and the file's total line count. For a file that is
+        not text, such as an image, its content type, size and handle instead;
+        pass the handle to a tool that takes a file location, or use it as an
+        image source in markdown.
     """
     target = deep_files.resolve(context, path)
     entry = deep_files.backend().list(context).get(target)
     if entry is None:
         return {"path": _display(target), "error": "no such file"}
-    lines = deep_files.backend().read(context, entry).decode("utf-8").splitlines()
+    data = None if _binary_type(entry.content_type) else deep_files.backend().read(context, entry)
+    text = _decode(data, entry.content_type) if data is not None else None
+    if text is None:
+        return {
+            "path": _display(target),
+            "content_type": entry.content_type or "application/octet-stream",
+            "size": entry.size,
+            "handle": entry.handle,
+            "note": "This file is not text, so its content is not shown.",
+        }
+    lines = text.splitlines()
     chunk = lines[offset : offset + limit]
     return {
         "path": _display(target),
@@ -373,6 +395,29 @@ def read_file(path: str, offset: int = 0, limit: int = 2000, context: ToolContex
         "offset": offset,
         "returned_lines": len(chunk),
     }
+
+
+_TEXT_TYPES = ("application/json", "application/markdown")
+
+
+def _is_text_type(content_type: str) -> bool:
+    kind = (content_type or "").split(";")[0].strip().lower()
+    return kind.startswith("text/") or kind in _TEXT_TYPES
+
+
+def _binary_type(content_type: str) -> bool:
+    """True when the content type says the file is not text."""
+    return bool(content_type) and not _is_text_type(content_type)
+
+
+def _decode(data: bytes, content_type: str) -> Optional[str]:
+    """The text of *data*, or ``None`` when a file with no content type is not UTF-8."""
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        if _is_text_type(content_type):
+            raise
+        return None
 
 
 def _store(context: Optional[ToolContext], target: str, text: str) -> dict:
@@ -596,6 +641,7 @@ def workspace_dir(execution_id: str, workspace: Optional[Union[str, Path]] = Non
 # through deep_agent() and should not attach them to other agents.
 __all__ = [
     "deep_agent",
+    "export_report",
     "export_run",
     "list_run_files",
     "read_run_file",
